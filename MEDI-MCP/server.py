@@ -1,13 +1,29 @@
 import base64
+import hmac
+import os
 from io import BytesIO
+from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from PIL import Image, UnidentifiedImageError
 import pytesseract
-from mcp.server.fastmcp import FastMCP
 
 MAX_BASE64_LENGTH = 10 * 1024 * 1024  # ~7.5 MB decoded limit
 MAX_IMAGE_PIXELS = 25_000_000
+ALLOWED_HOST = os.getenv(
+    "MCP_ALLOWED_HOST",
+    "MCP_HOST_HAVE_TO_UPDATE_HERE",
+)
+MCP_AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "")
 
-mcp = FastMCP("MedicineExtractor")
+mcp = FastMCP(
+    "MedicineExtractor",
+    host="0.0.0.0",
+    port=3000,
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[ALLOWED_HOST, "localhost:3000", "127.0.0.1:3000"],
+    ),
+)
 
 
 def _decode_and_validate_image(base64_image: str) -> Image.Image:
@@ -53,5 +69,54 @@ def get_medicine_info(base64_image: str) -> str:
         return "Unexpected error while processing the image."
 
 
+class BearerAuthMiddleware:
+    """Enforce constant-time Bearer token auth on HTTP/MCP requests."""
+
+    def __init__(self, app, token: str) -> None:
+        self.app = app
+        self.token = token
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        if not self.token:
+            await self._reject(send, 503, "Server auth token not configured.")
+            return
+
+        headers = dict(scope.get("headers", []))
+        auth_header = headers.get(b"authorization", b"").decode("latin-1")
+        scheme, _, credentials = auth_header.partition(" ")
+
+        if scheme.lower() != "bearer" or not hmac.compare_digest(credentials, self.token):
+            await self._reject(send, 401, "Unauthorized")
+            return
+
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _reject(send, status: int, message: str) -> None:
+        body = message.encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"text/plain; charset=utf-8"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body})
+
+
+def create_app():
+    base_app = mcp.streamable_http_app()
+    return BearerAuthMiddleware(base_app, MCP_AUTH_TOKEN)
+
+
 if __name__ == "__main__":
-    mcp.run()
+    import uvicorn
+
+    uvicorn.run(create_app(), host="0.0.0.0", port=3000)
